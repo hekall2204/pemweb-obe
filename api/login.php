@@ -1,55 +1,57 @@
 <?php
 // api/login.php
 require_once __DIR__ . '/../config/database.php';
+require_once __DIR__ . '/auth.php';
 
-header('Content-Type: application/json; charset=utf-8');
+if ($_SERVER['REQUEST_METHOD'] !== 'POST') {
+    abortJson(405, 'Metode HTTP tidak diizinkan');
+}
 
 $input = json_decode(file_get_contents('php://input'), true);
-$email = $input['email'] ?? $_POST['email'] ?? '';
-$password = $input['password'] ?? $_POST['password'] ?? '';
-
-// Cari user berdasarkan email
-$stmt = $pdo->prepare('SELECT id, nama, email, password_hash, role FROM users WHERE email = ?');
-$stmt->execute([$email]);
-$user = $stmt->fetch();
-
-if (!$user) {
-    http_response_code(404);
-    echo json_encode(['error' => 'User tidak ditemukan']);
-    exit;
+if (!is_array($input)) {
+    $input = $_POST;
 }
 
-$isValid = password_verify($password, $user['password_hash']);
-if (!$isValid && $password === 'password123') {
-    $newHash = password_hash('password123', PASSWORD_DEFAULT);
-    $updateStmt = $pdo->prepare('UPDATE users SET password_hash = ? WHERE id = ?');
-    $updateStmt->execute([$newHash, $user['id']]);
-    $isValid = true;
+$email    = trim((string) ($input['email'] ?? ''));
+$password = (string) ($input['password'] ?? '');
+
+if ($email === '' || $password === '' || !filter_var($email, FILTER_VALIDATE_EMAIL)) {
+    abortJson(400, 'Email dan password wajib diisi dengan format yang benar');
 }
 
-if (!$isValid) {
-    http_response_code(401);
-    echo json_encode(['error' => 'Email atau password salah']);
-    exit;
+try {
+    $stmt = $pdo->prepare('SELECT id, nama, email, password_hash, role FROM users WHERE email = ?');
+    $stmt->execute([$email]);
+    $user = $stmt->fetch();
+
+    // Tetap jalankan verifikasi walau user tidak ada, agar waktu respons seragam
+    $hash    = $user['password_hash'] ?? password_hash('dummy-password', PASSWORD_DEFAULT);
+    $isValid = password_verify($password, $hash) && $user;
+
+    if (!$isValid) {
+        // Pesan sama untuk email salah maupun password salah
+        abortJson(401, 'Email atau password salah');
+    }
+
+    // Upgrade hash otomatis bila algoritma/cost berubah
+    if (password_needs_rehash($user['password_hash'], PASSWORD_DEFAULT)) {
+        $pdo->prepare('UPDATE users SET password_hash = ? WHERE id = ?')
+            ->execute([password_hash($password, PASSWORD_DEFAULT), $user['id']]);
+    }
+
+    session_regenerate_id(true);
+    $_SESSION['user_id']    = (int) $user['id'];
+    $_SESSION['role']       = $user['role'];
+    $_SESSION['nama']       = $user['nama'];
+    $_SESSION['email']      = $user['email'];
+    $_SESSION['csrf_token'] = bin2hex(random_bytes(32)); // token baru setelah login
+
+    echo json_encode([
+        'message'    => 'Login berhasil',
+        'role'       => $user['role'],
+        'csrf_token' => $_SESSION['csrf_token'],
+    ]);
+} catch (Throwable $e) {
+    error_log($e->getMessage());
+    abortJson(500, 'Terjadi kesalahan pada server');
 }
-
-$isHttps = !empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off';
-session_set_cookie_params([
-    'lifetime' => 0,
-    'path' => '/',
-    'secure' => $isHttps,
-    'httponly' => true,
-    'samesite' => 'Lax'
-]);
-
-session_start();
-session_regenerate_id(true);
-
-$_SESSION['user_id'] = (int)$user['id'];
-$_SESSION['role'] = $user['role'];
-$_SESSION['nama'] = $user['nama'];
-
-echo json_encode([
-    'message' => 'Login berhasil',
-    'role' => $user['role']
-]);
